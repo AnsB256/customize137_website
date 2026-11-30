@@ -1,5 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   ArrowUpRight,
   Check,
   ChevronDown,
@@ -9,8 +10,11 @@ import {
   Database,
   GitBranch,
   Globe2,
+  Loader2,
+  Mail,
   Menu,
   Network,
+  RotateCcw,
   X,
   Zap,
 } from 'lucide-react'
@@ -47,6 +51,85 @@ const inquiryServiceOptions = [
  * or a custom FastAPI/Node webhook). Configure `VITE_CONTACT_API_URL` in `.env`.
  */
 const CONTACT_API_URL = import.meta.env.VITE_CONTACT_API_URL as string | undefined
+const DRAFT_STORAGE_KEY = 'c137_brief_draft_v1'
+
+interface InquiryFormData {
+  name: string
+  organization: string
+  email: string
+  phone: string
+  timeline: string
+  scope: string
+  brief: string
+}
+
+type ValidatedField = 'name' | 'email' | 'phone' | 'brief'
+type FormErrors = Partial<Record<ValidatedField, string>>
+
+const EMPTY_FORM_DATA: InquiryFormData = {
+  name: '',
+  organization: '',
+  email: '',
+  phone: '',
+  timeline: '',
+  scope: '',
+  brief: '',
+}
+
+function normalizePhone(raw: string): string {
+  const cleaned = raw.trim().replace(/[^\d+\-()\s]/g, '').replace(/\s+/g, ' ')
+  return cleaned
+}
+
+function validateField(field: ValidatedField, value: string): string | undefined {
+  const trimmed = value.trim()
+  if (field === 'name') {
+    if (!trimmed) return 'Enter your name so we know who to address.'
+    if (trimmed.length < 2) return 'Enter at least 2 characters for your name.'
+  }
+  if (field === 'email') {
+    if (!trimmed) return 'Enter a work email so an engineer can reply.'
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmed)) {
+      return 'Enter a valid email address, e.g. you@company.com.'
+    }
+  }
+  if (field === 'phone' && trimmed.length > 0) {
+    const digits = trimmed.replace(/\D/g, '')
+    if (digits.length < 7 || digits.length > 15) {
+      return 'Enter a valid phone number with 7–15 digits, e.g. +256 700 123 456.'
+    }
+  }
+  if (field === 'brief') {
+    if (!trimmed) return 'Describe what you are building so we can prepare an architecture review.'
+    if (trimmed.length < 15) return 'Add a sentence or two (at least 15 characters) about your goal.'
+  }
+  return undefined
+}
+
+function loadSavedDraft(): { formData: InquiryFormData; selectedServices: string[] } | null {
+  try {
+    const raw = localStorage.getItem(DRAFT_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as {
+      formData?: Partial<InquiryFormData>
+      selectedServices?: unknown
+    }
+    const mergedData: InquiryFormData = { ...EMPTY_FORM_DATA, ...(parsed.formData ?? {}) }
+    const services = Array.isArray(parsed.selectedServices)
+      ? parsed.selectedServices.filter(
+          (item): item is string =>
+            typeof item === 'string' &&
+            (inquiryServiceOptions as readonly string[]).includes(item),
+        )
+      : ['Software Engineering']
+    return {
+      formData: mergedData,
+      selectedServices: services.length > 0 ? services : ['Software Engineering'],
+    }
+  } catch {
+    return null
+  }
+}
 
 /**
  * Main Application Component (`src/App.tsx`)
@@ -62,8 +145,11 @@ const CONTACT_API_URL = import.meta.env.VITE_CONTACT_API_URL as string | undefin
  * - Section 06: Hybrid API + Email/Clipboard Project Brief Inquiry Form
  */
 function App() {
-  // Mobile navigation drawer state
+  const initialDraft = loadSavedDraft()
+
+  // Mobile navigation drawer state & container ref for outside-click dismissal
   const [menuOpen, setMenuOpen] = useState(false)
+  const headerRef = useRef<HTMLElement>(null)
 
   // Active category filter in the Selected Deployments (#work) section
   const [filter, setFilter] = useState<string>('All Deployments')
@@ -74,21 +160,70 @@ function App() {
   // Currently active project for the Case Study detail modal (`null` when closed)
   const [activeCaseStudy, setActiveCaseStudy] = useState<PortfolioProject | null>(null)
 
-  // Contact form submission & feedback states
+  // Contact form submission, error recovery, validation & draft states
   const [submitted, setSubmitted] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [deliveredViaApi, setDeliveredViaApi] = useState(false)
+  const [submitError, setSubmitError] = useState<string | null>(null)
   const [copiedBrief, setCopiedBrief] = useState(false)
-  const [selectedServices, setSelectedServices] = useState<string[]>(['Software Engineering'])
-  const [formData, setFormData] = useState({
-    name: '',
-    organization: '',
-    email: '',
-    phone: '',
-    timeline: '',
-    scope: '',
-    brief: '',
-  })
+  const [copyError, setCopyError] = useState<string | null>(null)
+  const [formErrors, setFormErrors] = useState<FormErrors>({})
+  const [serviceHint, setServiceHint] = useState<string | null>(null)
+  const [selectedServices, setSelectedServices] = useState<string[]>(
+    () => initialDraft?.selectedServices ?? ['Software Engineering'],
+  )
+  const [formData, setFormData] = useState<InquiryFormData>(
+    () => initialDraft?.formData ?? EMPTY_FORM_DATA,
+  )
+
+  const hasDraftContent =
+    formData.name.trim().length > 0 ||
+    formData.organization.trim().length > 0 ||
+    formData.email.trim().length > 0 ||
+    formData.phone.trim().length > 0 ||
+    formData.timeline.length > 0 ||
+    formData.scope.length > 0 ||
+    formData.brief.trim().length > 0
+
+  // Close mobile navigation drawer on Escape key or outside click
+  useEffect(() => {
+    if (!menuOpen) return
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMenuOpen(false)
+      }
+    }
+
+    const handlePointerDown = (event: MouseEvent) => {
+      if (headerRef.current && !headerRef.current.contains(event.target as Node)) {
+        setMenuOpen(false)
+      }
+    }
+
+    window.addEventListener('keydown', handleKeyDown)
+    document.addEventListener('mousedown', handlePointerDown)
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown)
+      document.removeEventListener('mousedown', handlePointerDown)
+    }
+  }, [menuOpen])
+
+  // Auto-persist in-progress technical brief draft to localStorage
+  useEffect(() => {
+    try {
+      if (hasDraftContent) {
+        localStorage.setItem(
+          DRAFT_STORAGE_KEY,
+          JSON.stringify({ formData, selectedServices }),
+        )
+      } else {
+        localStorage.removeItem(DRAFT_STORAGE_KEY)
+      }
+    } catch {
+      // Ignore storage quota or private-browsing restrictions
+    }
+  }, [formData, selectedServices, hasDraftContent])
 
   // Filter portfolio items based on the active category pill
   const filteredProjects =
@@ -97,15 +232,78 @@ function App() {
       : portfolio.filter((project) => project.division === filter)
 
   /**
-   * Toggles a discipline pill in the inquiry form.
-   * Ensures at least one discipline remains selected or allows multi-select.
+   * Toggles a discipline pill in the inquiry form while ensuring at least one
+   * discipline stays selected.
    */
   const toggleService = (service: string) => {
-    setSelectedServices((current) =>
-      current.includes(service)
-        ? current.filter((item) => item !== service)
-        : [...current, service],
-    )
+    setServiceHint(null)
+    setSelectedServices((current) => {
+      if (current.includes(service)) {
+        if (current.length === 1) {
+          setServiceHint('Keep at least one discipline selected.')
+          return current
+        }
+        return current.filter((item) => item !== service)
+      }
+      return [...current, service]
+    })
+  }
+
+  /**
+   * Updates a form field and clears any active validation error as the user fixes it.
+   */
+  const updateFormField = (field: keyof InquiryFormData, value: string) => {
+    setFormData((prev) => ({ ...prev, [field]: value }))
+    if (submitError) setSubmitError(null)
+    if (field === 'name' || field === 'email' || field === 'phone' || field === 'brief') {
+      if (formErrors[field]) {
+        const nextError = validateField(field, value)
+        setFormErrors((prev) => ({ ...prev, [field]: nextError }))
+      }
+    }
+  }
+
+  /**
+   * Normalizes whitespace/formatting on blur and runs accessible inline validation.
+   */
+  const handleFieldBlur = (field: ValidatedField) => {
+    setFormData((prev) => {
+      const normalized =
+        field === 'phone'
+          ? normalizePhone(prev.phone)
+          : field === 'email'
+            ? prev.email.trim().toLowerCase()
+            : prev[field].trim()
+      const error = validateField(field, normalized)
+      setFormErrors((curr) => ({ ...curr, [field]: error }))
+      return normalized === prev[field] ? prev : { ...prev, [field]: normalized }
+    })
+  }
+
+  /**
+   * Resets the inquiry form and clears any saved draft.
+   */
+  const handleClearDraft = () => {
+    setFormData(EMPTY_FORM_DATA)
+    setSelectedServices(['Software Engineering'])
+    setFormErrors({})
+    setSubmitError(null)
+    setServiceHint(null)
+    setSubmitted(false)
+    setDeliveredViaApi(false)
+    try {
+      localStorage.removeItem(DRAFT_STORAGE_KEY)
+    } catch {
+      // Ignore storage restrictions
+    }
+  }
+
+  /**
+   * Filters Section 03 (#work) to a specific division and scrolls smoothly.
+   */
+  const handleSelectPortfolioCategory = (category: PortfolioProject['division']) => {
+    setFilter(category)
+    document.getElementById('work')?.scrollIntoView({ behavior: 'smooth' })
   }
 
   /**
@@ -113,8 +311,7 @@ function App() {
    * Section 03 (#work) to that division's deployments and scrolls smoothly.
    */
   const handleSelectDivisionWork = (division: Division) => {
-    setFilter(division.portfolioCategory)
-    document.getElementById('work')?.scrollIntoView({ behavior: 'smooth' })
+    handleSelectPortfolioCategory(division.portfolioCategory)
   }
 
   /**
@@ -143,6 +340,7 @@ function App() {
     }))
     setActiveCaseStudy(null)
     setSubmitted(false)
+    setSubmitError(null)
     document.getElementById('contact')?.scrollIntoView({ behavior: 'smooth' })
   }
 
@@ -152,16 +350,16 @@ function App() {
    */
   const formatBriefSummaryText = () =>
     [
-      `Client Name: ${formData.name}`,
-      `Organization: ${formData.organization || 'N/A'}`,
-      `Work Email: ${formData.email}`,
-      `Phone: ${formData.phone || 'N/A'}`,
+      `Client Name: ${formData.name.trim()}`,
+      `Organization: ${formData.organization.trim() || 'N/A'}`,
+      `Work Email: ${formData.email.trim()}`,
+      `Phone: ${normalizePhone(formData.phone) || 'N/A'}`,
       `Disciplines: ${selectedServices.join(', ') || 'General Systems Engineering'}`,
       `Timeline: ${formData.timeline || 'Not specified'}`,
       `Estimated Scope: ${formData.scope || 'Not specified'}`,
       '',
       'Technical Brief:',
-      formData.brief,
+      formData.brief.trim(),
     ].join('\n')
 
   /**
@@ -169,7 +367,7 @@ function App() {
    */
   const buildMailtoHref = () => {
     const subject = encodeURIComponent(
-      `[C137 Brief] ${formData.organization || formData.name || 'New System Inquiry'} (${
+      `[C137 Brief] ${formData.organization.trim() || formData.name.trim() || 'New System Inquiry'} (${
         selectedServices.join(', ') || 'General'
       })`,
     )
@@ -178,31 +376,69 @@ function App() {
   }
 
   /**
-   * Copies the formatted brief to the user's clipboard for quick sharing.
+   * Copies the formatted brief to the user's clipboard with visible fallback error feedback.
    */
   const handleCopyBrief = async () => {
+    setCopyError(null)
     try {
+      if (!navigator.clipboard) {
+        throw new Error('Clipboard API unavailable')
+      }
       await navigator.clipboard.writeText(formatBriefSummaryText())
       setCopiedBrief(true)
       window.setTimeout(() => setCopiedBrief(false), 2500)
     } catch {
-      // Clipboard API may be restricted in non-HTTPS contexts; ignore silently
+      setCopyError(
+        'Clipboard access is blocked in this browser context. Use "Open in Email Client" or email hello@customize137.com directly.',
+      )
     }
   }
 
   /**
-   * Handles form submission:
-   * 1. Persists a backup copy of the inquiry in `localStorage` so drafts are never lost.
-   * 2. If `VITE_CONTACT_API_URL` is configured, POSTs JSON to the backend/webhook.
-   * 3. Transitions to the confirmation screen with direct Email & Clipboard actions.
+   * Validates, normalizes, and submits the project brief:
+   * 1. Validates required fields and normalizes whitespace/phone/email silently.
+   * 2. Persists a local backup copy in `localStorage`.
+   * 3. If `VITE_CONTACT_API_URL` is configured, POSTs JSON and surfaces a clear
+   *    recovery alert with Retry + email fallback if delivery fails.
+   * 4. If no API endpoint is configured, transitions to an honest "One step left"
+   *    dispatch screen for Email or Clipboard delivery.
    */
-  const handleFormSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
+  const submitBrief = async () => {
+    const normalized: InquiryFormData = {
+      name: formData.name.trim(),
+      organization: formData.organization.trim(),
+      email: formData.email.trim().toLowerCase(),
+      phone: normalizePhone(formData.phone),
+      timeline: formData.timeline,
+      scope: formData.scope,
+      brief: formData.brief.trim(),
+    }
+    setFormData(normalized)
+
+    const nextErrors: FormErrors = {
+      name: validateField('name', normalized.name),
+      email: validateField('email', normalized.email),
+      phone: validateField('phone', normalized.phone),
+      brief: validateField('brief', normalized.brief),
+    }
+
+    const firstInvalidField = (['name', 'email', 'phone', 'brief'] as const).find(
+      (key) => Boolean(nextErrors[key]),
+    )
+    setFormErrors(nextErrors)
+
+    if (firstInvalidField) {
+      document.getElementById(`brief-${firstInvalidField}`)?.focus()
+      return
+    }
+
     setIsSubmitting(true)
+    setSubmitError(null)
+    setCopyError(null)
     setDeliveredViaApi(false)
 
     const payload = {
-      ...formData,
+      ...normalized,
       disciplines: selectedServices,
       submittedAt: new Date().toISOString(),
     }
@@ -226,11 +462,24 @@ function App() {
           },
           body: JSON.stringify(payload),
         })
-        if (response.ok) {
-          setDeliveredViaApi(true)
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`)
         }
+        setDeliveredViaApi(true)
+        setIsSubmitting(false)
+        setSubmitted(true)
+        try {
+          localStorage.removeItem(DRAFT_STORAGE_KEY)
+        } catch {
+          // Ignore storage restrictions
+        }
+        return
       } catch {
-        // Fall back gracefully to email/clipboard dispatch on network error
+        setIsSubmitting(false)
+        setSubmitError(
+          'Automatic transmission could not reach our server. Your brief is still saved below—retry now or dispatch it directly via email.',
+        )
+        return
       }
     }
 
@@ -238,12 +487,17 @@ function App() {
     setSubmitted(true)
   }
 
+  const handleFormSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    await submitBrief()
+  }
+
   return (
     <div className="site-shell">
       {/* =====================================================================
           STICKY TOP NAVIGATION BAR
           ===================================================================== */}
-      <header className="navbar">
+      <header ref={headerRef} className="navbar">
         <a className="brand-lockup" href="#top" aria-label="Customize137 home">
           <BrandLogo />
           <span className="brand-name">
@@ -262,27 +516,23 @@ function App() {
               {item}
             </a>
           ))}
-          {/* Visible only inside the mobile slide-down menu (< 900px) */}
-          <a className="mobile-deploy" href="#contact" onClick={() => setMenuOpen(false)}>
-            Deploy a Project <ArrowUpRight size={14} />
-          </a>
         </nav>
 
         <div className="nav-actions">
           <span className="status">
             <i /> All Systems Operational
           </span>
-          <a className="button button-light nav-cta" href="#contact">
-            Deploy a Project <ArrowUpRight size={15} />
+          <a className="button button-light nav-cta" href="#contact" onClick={() => setMenuOpen(false)}>
+            Deploy a Project <ArrowUpRight size={15} aria-hidden="true" />
           </a>
           <button
             type="button"
             className="menu-toggle"
             onClick={() => setMenuOpen(!menuOpen)}
-            aria-label="Toggle navigation menu"
+            aria-label={menuOpen ? 'Close navigation menu' : 'Open navigation menu'}
             aria-expanded={menuOpen}
           >
-            {menuOpen ? <X size={20} /> : <Menu size={20} />}
+            {menuOpen ? <X size={20} aria-hidden="true" /> : <Menu size={20} aria-hidden="true" />}
           </button>
         </div>
       </header>
@@ -325,7 +575,11 @@ function App() {
             </div>
           </div>
 
-          <ArchitecturePipeline activeNode={activeNode} setActiveNode={setActiveNode} />
+          <ArchitecturePipeline
+            activeNode={activeNode}
+            setActiveNode={setActiveNode}
+            onInspectDivision={handleSelectPortfolioCategory}
+          />
         </section>
 
         {/* ===================================================================
@@ -565,175 +819,362 @@ function App() {
               </div>
             </div>
 
-            <form className="inquiry-form" onSubmit={handleFormSubmit}>
+            <form className="inquiry-form" onSubmit={handleFormSubmit} noValidate>
               {submitted ? (
-                <div className="success-state">
-                  <CircleCheck size={42} />
+                <div
+                  className={`success-state ${deliveredViaApi ? 'is-delivered' : 'is-pending-dispatch'}`}
+                  role="status"
+                  aria-live="polite"
+                >
+                  {deliveredViaApi ? (
+                    <CircleCheck size={42} aria-hidden="true" />
+                  ) : (
+                    <Mail size={42} aria-hidden="true" />
+                  )}
                   <span className="mono">
-                    {deliveredViaApi ? 'TRANSMISSION_RECEIVED' : 'TRANSMISSION_READY'}
+                    {deliveredViaApi ? 'TRANSMISSION_RECEIVED' : 'ACTION_REQUIRED // STEP 2 OF 2'}
                   </span>
                   <h3>
-                    {deliveredViaApi ? "We'll be in touch." : 'Brief prepared for dispatch.'}
+                    {deliveredViaApi
+                      ? "We've received your brief."
+                      : 'One step left: send your brief.'}
                   </h3>
                   <p>
                     {deliveredViaApi ? (
                       <>
                         Thank you{formData.name ? `, ${formData.name}` : ''}. Your brief for{' '}
-                        <strong>{selectedServices.join(', ') || 'System Engineering'}</strong> has
-                        been logged. An engineer will respond within two business days.
+                        <strong>{selectedServices.join(', ')}</strong> was delivered and a copy was
+                        saved locally. An engineer will reply to{' '}
+                        <strong>{formData.email}</strong> within two business days.
                       </>
                     ) : (
                       <>
-                        Thank you{formData.name ? `, ${formData.name}` : ''}. Your configuration
-                        for <strong>{selectedServices.join(', ') || 'System Engineering'}</strong>{' '}
-                        is saved locally and ready to send via your email client or clipboard.
+                        Your brief for <strong>{selectedServices.join(', ')}</strong> is formatted
+                        and saved in this browser, but <strong>has not been sent yet</strong>. Open
+                        it in your email client or copy it below to send to{' '}
+                        <strong>hello@customize137.com</strong>.
                       </>
                     )}
                   </p>
+                  {copyError && (
+                    <div className="form-alert" role="alert">
+                      <AlertTriangle size={16} aria-hidden="true" />
+                      <span>{copyError}</span>
+                    </div>
+                  )}
                   <div className="success-actions">
-                    <a className="button button-primary" href={buildMailtoHref()}>
-                      Dispatch via Email <ArrowUpRight size={15} />
-                    </a>
+                    {!deliveredViaApi && (
+                      <a className="button button-primary" href={buildMailtoHref()}>
+                        Open in Email Client <ArrowUpRight size={15} aria-hidden="true" />
+                      </a>
+                    )}
                     <button
                       className="button button-ghost"
                       type="button"
                       onClick={handleCopyBrief}
                     >
-                      {copiedBrief ? <Check size={15} /> : <Copy size={15} />}
+                      {copiedBrief ? (
+                        <Check size={15} aria-hidden="true" />
+                      ) : (
+                        <Copy size={15} aria-hidden="true" />
+                      )}
                       {copiedBrief ? 'Brief Copied' : 'Copy Technical Brief'}
                     </button>
                     <button
                       className="button button-ghost"
                       type="button"
-                      onClick={() => setSubmitted(false)}
+                      onClick={() => {
+                        setSubmitted(false)
+                        setCopyError(null)
+                      }}
                     >
-                      Edit or send another brief
+                      Edit brief
+                    </button>
+                    <button
+                      className="button button-ghost"
+                      type="button"
+                      onClick={handleClearDraft}
+                    >
+                      Start a new brief
                     </button>
                   </div>
                 </div>
               ) : (
                 <>
                   <div className="form-heading">
-                    <span className="mono">PROJECT_CONFIG // NEW</span>
-                    <span>READY</span>
+                    <span className="mono">PROJECT_CONFIG // ~1 MIN</span>
+                    <div className="form-heading-status">
+                      {hasDraftContent ? (
+                        <>
+                          <span className="draft-status">DRAFT SAVED</span>
+                          <button
+                            type="button"
+                            className="draft-clear"
+                            onClick={handleClearDraft}
+                          >
+                            <RotateCcw size={12} aria-hidden="true" /> Clear
+                          </button>
+                        </>
+                      ) : (
+                        <span>READY</span>
+                      )}
+                    </div>
                   </div>
-                  <div className="form-row">
-                    <label>
-                      Client name
-                      <input
-                        required
-                        placeholder="Your name"
-                        value={formData.name}
-                        onChange={(e) =>
-                          setFormData((prev) => ({ ...prev, name: e.target.value }))
-                        }
-                      />
-                    </label>
-                    <label>
-                      Organization
-                      <input
-                        placeholder="Company / organization"
-                        value={formData.organization}
-                        onChange={(e) =>
-                          setFormData((prev) => ({ ...prev, organization: e.target.value }))
-                        }
-                      />
-                    </label>
-                  </div>
-                  <div className="form-row">
-                    <label>
-                      Work email
-                      <input
-                        required
-                        type="email"
-                        placeholder="you@company.com"
-                        value={formData.email}
-                        onChange={(e) =>
-                          setFormData((prev) => ({ ...prev, email: e.target.value }))
-                        }
-                      />
-                    </label>
-                    <label>
-                      Phone <span className="optional">(optional)</span>
-                      <input
-                        placeholder="+256 ..."
-                        value={formData.phone}
-                        onChange={(e) =>
-                          setFormData((prev) => ({ ...prev, phone: e.target.value }))
-                        }
-                      />
-                    </label>
-                  </div>
-                  <fieldset>
-                    <legend>What should we build?</legend>
-                    <div className="service-toggles">
-                      {inquiryServiceOptions.map((service) => (
-                        <button
-                          type="button"
-                          key={service}
-                          className={selectedServices.includes(service) ? 'selected' : ''}
-                          onClick={() => toggleService(service)}
-                        >
-                          {selectedServices.includes(service) && <Check size={14} />}
-                          {service}
-                        </button>
-                      ))}
+
+                  {submitError && (
+                    <div className="form-alert" role="alert">
+                      <AlertTriangle size={18} aria-hidden="true" />
+                      <div className="form-alert-body">
+                        <p>{submitError}</p>
+                        <div className="form-alert-actions">
+                          <button
+                            type="button"
+                            className="button button-primary"
+                            onClick={() => void submitBrief()}
+                            disabled={isSubmitting}
+                          >
+                            Retry transmission
+                          </button>
+                          <a className="button button-ghost" href={buildMailtoHref()}>
+                            Send via Email <ArrowUpRight size={14} aria-hidden="true" />
+                          </a>
+                          <button
+                            type="button"
+                            className="button button-ghost"
+                            onClick={handleCopyBrief}
+                          >
+                            {copiedBrief ? 'Brief Copied' : 'Copy Brief'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {copyError && (
+                    <div className="form-alert" role="alert">
+                      <AlertTriangle size={16} aria-hidden="true" />
+                      <span>{copyError}</span>
+                    </div>
+                  )}
+
+                  <fieldset className="form-section">
+                    <legend className="form-section-legend">01 // Contact Details</legend>
+                    <div className="form-row">
+                      <label htmlFor="brief-name">
+                        <span className="field-label">
+                          <span>Client name</span>
+                        </span>
+                        <input
+                          id="brief-name"
+                          name="name"
+                          type="text"
+                          autoComplete="name"
+                          required
+                          aria-invalid={Boolean(formErrors.name)}
+                          aria-describedby={formErrors.name ? 'brief-name-error' : undefined}
+                          placeholder="e.g. Amina Nsubuga"
+                          value={formData.name}
+                          onChange={(e) => updateFormField('name', e.target.value)}
+                          onBlur={() => handleFieldBlur('name')}
+                        />
+                        {formErrors.name && (
+                          <span id="brief-name-error" className="field-error" role="alert">
+                            {formErrors.name}
+                          </span>
+                        )}
+                      </label>
+                      <label htmlFor="brief-email">
+                        <span className="field-label">
+                          <span>Work email</span>
+                        </span>
+                        <input
+                          id="brief-email"
+                          name="email"
+                          type="email"
+                          autoComplete="email"
+                          inputMode="email"
+                          required
+                          aria-invalid={Boolean(formErrors.email)}
+                          aria-describedby={formErrors.email ? 'brief-email-error' : undefined}
+                          placeholder="you@company.com"
+                          value={formData.email}
+                          onChange={(e) => updateFormField('email', e.target.value)}
+                          onBlur={() => handleFieldBlur('email')}
+                        />
+                        {formErrors.email && (
+                          <span id="brief-email-error" className="field-error" role="alert">
+                            {formErrors.email}
+                          </span>
+                        )}
+                      </label>
+                    </div>
+                    <div className="form-row">
+                      <label htmlFor="brief-organization">
+                        <span className="field-label">
+                          <span>Organization</span>
+                          <span className="optional">(optional)</span>
+                        </span>
+                        <input
+                          id="brief-organization"
+                          name="organization"
+                          type="text"
+                          autoComplete="organization"
+                          placeholder="Company or team"
+                          value={formData.organization}
+                          onChange={(e) => updateFormField('organization', e.target.value)}
+                        />
+                      </label>
+                      <label htmlFor="brief-phone">
+                        <span className="field-label">
+                          <span>Phone</span>
+                          <span className="optional">(optional)</span>
+                        </span>
+                        <input
+                          id="brief-phone"
+                          name="tel"
+                          type="tel"
+                          autoComplete="tel"
+                          inputMode="tel"
+                          aria-invalid={Boolean(formErrors.phone)}
+                          aria-describedby={formErrors.phone ? 'brief-phone-error' : undefined}
+                          placeholder="+256 700 000 000"
+                          value={formData.phone}
+                          onChange={(e) => updateFormField('phone', e.target.value)}
+                          onBlur={() => handleFieldBlur('phone')}
+                        />
+                        {formErrors.phone && (
+                          <span id="brief-phone-error" className="field-error" role="alert">
+                            {formErrors.phone}
+                          </span>
+                        )}
+                      </label>
                     </div>
                   </fieldset>
-                  <div className="form-row">
-                    <label>
-                      Timeline
-                      <select
-                        value={formData.timeline}
-                        onChange={(e) =>
-                          setFormData((prev) => ({ ...prev, timeline: e.target.value }))
-                        }
-                      >
-                        <option value="" disabled>
-                          Select a timeline
-                        </option>
-                        <option value="1–3 months">1–3 months</option>
-                        <option value="3–6 months">3–6 months</option>
-                        <option value="6+ months">6+ months</option>
-                      </select>
+
+                  <fieldset className="form-section">
+                    <legend className="form-section-legend">02 // Project Scope</legend>
+                    <div className="service-field">
+                      <span className="field-label">
+                        <span>What should we build?</span>
+                      </span>
+                      <div className="service-toggles" role="group" aria-label="Engineering disciplines">
+                        {inquiryServiceOptions.map((service) => {
+                          const isSelected = selectedServices.includes(service)
+                          return (
+                            <button
+                              type="button"
+                              key={service}
+                              aria-pressed={isSelected}
+                              className={isSelected ? 'selected' : ''}
+                              onClick={() => toggleService(service)}
+                            >
+                              {isSelected && <Check size={14} aria-hidden="true" />}
+                              {service}
+                            </button>
+                          )
+                        })}
+                      </div>
+                      {serviceHint && (
+                        <span className="field-hint" role="status">
+                          {serviceHint}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="form-row">
+                      <label htmlFor="brief-timeline">
+                        <span className="field-label">
+                          <span>Timeline</span>
+                          <span className="optional">(optional)</span>
+                        </span>
+                        <span className="select-wrap">
+                          <select
+                            id="brief-timeline"
+                            name="timeline"
+                            value={formData.timeline}
+                            onChange={(e) => updateFormField('timeline', e.target.value)}
+                          >
+                            <option value="">Select a timeline</option>
+                            <option value="1–3 months">1–3 months</option>
+                            <option value="3–6 months">3–6 months</option>
+                            <option value="6+ months">6+ months</option>
+                          </select>
+                          <ChevronDown className="select-chevron" size={16} aria-hidden="true" />
+                        </span>
+                      </label>
+                      <label htmlFor="brief-scope">
+                        <span className="field-label">
+                          <span>Estimated scope</span>
+                          <span className="optional">(optional)</span>
+                        </span>
+                        <span className="select-wrap">
+                          <select
+                            id="brief-scope"
+                            name="scope"
+                            value={formData.scope}
+                            onChange={(e) => updateFormField('scope', e.target.value)}
+                          >
+                            <option value="">Select a scope</option>
+                            <option value="Focused build">Focused build</option>
+                            <option value="Multi-phase system">Multi-phase system</option>
+                            <option value="Exploration / advisory">Exploration / advisory</option>
+                          </select>
+                          <ChevronDown className="select-chevron" size={16} aria-hidden="true" />
+                        </span>
+                      </label>
+                    </div>
+
+                    <label htmlFor="brief-brief">
+                      <span className="field-label">
+                        <span>Technical brief</span>
+                      </span>
+                      <textarea
+                        id="brief-brief"
+                        name="brief"
+                        required
+                        aria-invalid={Boolean(formErrors.brief)}
+                        aria-describedby={formErrors.brief ? 'brief-brief-error' : undefined}
+                        placeholder="What are you trying to make possible? Share goals, constraints, or hardware/software targets."
+                        rows={4}
+                        value={formData.brief}
+                        onChange={(e) => updateFormField('brief', e.target.value)}
+                        onBlur={() => handleFieldBlur('brief')}
+                      />
+                      {formErrors.brief && (
+                        <span id="brief-brief-error" className="field-error" role="alert">
+                          {formErrors.brief}
+                        </span>
+                      )}
                     </label>
-                    <label>
-                      Estimated scope
-                      <select
-                        value={formData.scope}
-                        onChange={(e) =>
-                          setFormData((prev) => ({ ...prev, scope: e.target.value }))
-                        }
-                      >
-                        <option value="" disabled>
-                          Select a scope
-                        </option>
-                        <option value="Focused build">Focused build</option>
-                        <option value="Multi-phase system">Multi-phase system</option>
-                        <option value="Exploration / advisory">Exploration / advisory</option>
-                      </select>
-                    </label>
-                  </div>
-                  <label>
-                    Technical brief
-                    <textarea
-                      required
-                      placeholder="What are you trying to make possible?"
-                      rows={4}
-                      value={formData.brief}
-                      onChange={(e) =>
-                        setFormData((prev) => ({ ...prev, brief: e.target.value }))
-                      }
-                    />
-                  </label>
+                  </fieldset>
+
                   <button
                     className="button button-primary submit-button"
                     type="submit"
                     disabled={isSubmitting}
+                    aria-busy={isSubmitting}
                   >
-                    {isSubmitting ? 'Transmitting...' : 'Transmit project brief'}{' '}
-                    <ArrowUpRight size={16} />
+                    {isSubmitting ? (
+                      <>
+                        <Loader2 size={16} className="spin" aria-hidden="true" />
+                        Transmitting brief…
+                      </>
+                    ) : CONTACT_API_URL ? (
+                      <>
+                        Transmit project brief <ArrowUpRight size={16} aria-hidden="true" />
+                      </>
+                    ) : (
+                      <>
+                        Prepare email brief <ArrowUpRight size={16} aria-hidden="true" />
+                      </>
+                    )}
                   </button>
+                  {!CONTACT_API_URL && (
+                    <p className="submit-note">
+                      Prepares a formatted brief you can send via your email client or copy to
+                      clipboard.
+                    </p>
+                  )}
                 </>
               )}
             </form>
@@ -800,11 +1241,22 @@ function App() {
 function ArchitecturePipeline({
   activeNode,
   setActiveNode,
+  onInspectDivision,
 }: {
   activeNode: number
   setActiveNode: (value: number) => void
+  onInspectDivision: (category: PortfolioProject['division']) => void
 }) {
-  const nodes = [
+  const nodes: Array<{
+    icon: typeof Cpu
+    number: string
+    label: string
+    title: string
+    details: readonly string[]
+    color: 'orange' | 'blue' | 'teal'
+    division: PortfolioProject['division']
+    outcome: string
+  }> = [
     {
       icon: Cpu,
       number: '01',
@@ -812,6 +1264,8 @@ function ArchitecturePipeline({
       title: 'The physical layer',
       details: ['ESP32 / ARM Cortex', 'LoRaWAN Link: 99.8%', 'PCB & 3D CAD Enclosure'],
       color: 'orange',
+      division: 'Embedded & IoT',
+      outcome: 'Low-power sensor nodes, custom PCBs, and weatherproof telemetry hardware.',
     },
     {
       icon: Database,
@@ -820,6 +1274,8 @@ function ArchitecturePipeline({
       title: 'The intelligence layer',
       details: ['Docker / PostgreSQL', 'Multi-Tier Approval Engine', 'REST / GraphQL APIs'],
       color: 'blue',
+      division: 'Software Engineering',
+      outcome: 'Resilient APIs, RBAC approval workflows, and containerized data platforms.',
     },
     {
       icon: Globe2,
@@ -828,8 +1284,12 @@ function ArchitecturePipeline({
       title: 'The human layer',
       details: ['Figma System Tokens', '3D Product Render', 'WCAG AA UI'],
       color: 'teal',
+      division: 'Graphics & UI/UX',
+      outcome: 'Accessible product interfaces, design systems, and 3D hardware visuals.',
     },
   ]
+
+  const current = nodes[activeNode] ?? nodes[1]
 
   return (
     <div className="pipeline-wrap">
@@ -839,21 +1299,23 @@ function ArchitecturePipeline({
           <i /> CONNECTED
         </span>
       </div>
-      <div className="pipeline">
+      <div className="pipeline" role="group" aria-label="System architecture layers">
         {nodes.map((node, index) => {
           const Icon = node.icon
+          const isSelected = activeNode === index
           return (
             <button
               type="button"
               key={node.number}
-              className={`pipeline-node ${node.color} ${activeNode === index ? 'selected' : ''}`}
+              aria-pressed={isSelected}
+              className={`pipeline-node ${node.color} ${isSelected ? 'selected' : ''}`}
               onMouseEnter={() => setActiveNode(index)}
               onFocus={() => setActiveNode(index)}
               onClick={() => setActiveNode(index)}
             >
               <div className="node-top">
                 <span className="node-number">{node.number}</span>
-                <Icon size={17} />
+                <Icon size={17} aria-hidden="true" />
                 <span className="mono">{node.label}</span>
               </div>
               <strong>{node.title}</strong>
@@ -869,6 +1331,16 @@ function ArchitecturePipeline({
           )
         })}
       </div>
+      <div className="pipeline-inspector" aria-live="polite">
+        <p>{current.outcome}</p>
+        <button
+          type="button"
+          className="pipeline-inspect-btn"
+          onClick={() => onInspectDivision(current.division)}
+        >
+          View {current.division} work <ArrowUpRight size={14} aria-hidden="true" />
+        </button>
+      </div>
       <div className="pipeline-rail">
         <span />
         <span />
@@ -877,7 +1349,7 @@ function ArchitecturePipeline({
       <div className="pipeline-footer">
         <span className="mono">C137_CORE</span>
         <a href="#architecture">
-          One connected system <ArrowUpRight size={14} />
+          One connected system <ArrowUpRight size={14} aria-hidden="true" />
         </a>
       </div>
     </div>

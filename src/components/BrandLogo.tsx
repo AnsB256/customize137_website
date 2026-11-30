@@ -6,12 +6,12 @@ import { useState } from 'react'
  * `logo.jpeg.jpeg`, `logo.png`, `logo.jpeg`, `logo.jpg`, `logo.webp`, or `logo.svg`.
  */
 const LOGO_CANDIDATES = [
-  'logo.jpeg.jpeg',
-  'logo.png',
   'logo.jpeg',
+  'logo.png',
   'logo.jpg',
   'logo.webp',
   'logo.svg',
+  'logo.jpeg.jpeg',
 ] as const
 
 /**

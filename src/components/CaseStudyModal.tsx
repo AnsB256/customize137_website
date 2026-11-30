@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { ArrowUpRight, Check, CircleCheck, Layers, ShieldCheck, X } from 'lucide-react'
 import type { PortfolioProject } from '../data/siteData'
 
@@ -11,6 +11,9 @@ interface CaseStudyModalProps {
   onStartSimilarProject: (project: PortfolioProject) => void
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
 /**
  * CaseStudyModal (`src/components/CaseStudyModal.tsx`)
  * ----------------------------------------------------------------------------
@@ -19,6 +22,8 @@ interface CaseStudyModalProps {
  *
  * Accessibility & UX features:
  * - Closes automatically when pressing the `Escape` key.
+ * - Moves focus into the modal on open, traps Tab/Shift+Tab inside, and
+ *   restores focus to the triggering element on close.
  * - Locks background page scrolling while open.
  * - Closes when clicking the dimmed backdrop overlay.
  * - Provides a direct "Deploy a Similar System" handoff to the inquiry form.
@@ -28,23 +33,59 @@ export default function CaseStudyModal({
   onClose,
   onStartSimilarProject,
 }: CaseStudyModalProps) {
-  // Bind Escape key listener and lock body scroll while the modal is open
+  const panelRef = useRef<HTMLDivElement>(null)
+  const closeButtonRef = useRef<HTMLButtonElement>(null)
+
+  // Manage Escape close, keyboard focus trap, focus restoration, and body scroll lock
   useEffect(() => {
     if (!project) return
 
+    const previouslyFocused = document.activeElement as HTMLElement | null
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+
+    // Move focus into the dialog immediately so keyboard & screen reader users enter it
+    window.requestAnimationFrame(() => {
+      closeButtonRef.current?.focus()
+    })
+
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        event.preventDefault()
         onClose()
+        return
+      }
+
+      if (event.key === 'Tab' && panelRef.current) {
+        const focusable = Array.from(
+          panelRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        )
+        if (focusable.length === 0) return
+
+        const first = focusable[0]
+        const last = focusable[focusable.length - 1]
+        const active = document.activeElement as HTMLElement | null
+
+        if (event.shiftKey) {
+          if (!active || active === first || !panelRef.current.contains(active)) {
+            event.preventDefault()
+            last.focus()
+          }
+        } else if (!active || active === last || !panelRef.current.contains(active)) {
+          event.preventDefault()
+          first.focus()
+        }
       }
     }
 
-    const previousOverflow = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
     window.addEventListener('keydown', handleKeyDown)
 
     return () => {
       document.body.style.overflow = previousOverflow
       window.removeEventListener('keydown', handleKeyDown)
+      if (previouslyFocused && document.contains(previouslyFocused)) {
+        previouslyFocused.focus()
+      }
     }
   }, [project, onClose])
 
@@ -62,6 +103,7 @@ export default function CaseStudyModal({
     >
       {/* Stop click propagation inside the modal panel so clicking content doesn't close it */}
       <div
+        ref={panelRef}
         className={`modal-panel ${project.color}`}
         onClick={(event) => event.stopPropagation()}
       >
@@ -72,12 +114,13 @@ export default function CaseStudyModal({
             <span className={`division-dot ${project.color}`}>{project.division}</span>
           </div>
           <button
+            ref={closeButtonRef}
             type="button"
             className="modal-close"
             onClick={onClose}
             aria-label="Close case study modal"
           >
-            <X size={18} />
+            <X size={18} aria-hidden="true" />
           </button>
         </div>
 
